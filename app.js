@@ -24,9 +24,24 @@ const state = {
   frameIndex: 0,
   lastSwitch: 0,
   encoding: false,
+  exportUrl: null,
+  exportBytes: 0,
+  exportKey: "",
+};
+
+const previewState = {
+  worker: null,
+  key: "",
+  token: 0,
+  busy: false,
+  timer: 0,
+  cache: new Map(),
+  offscreen: null,
+  offCtx: null,
 };
 
 const ui = {};
+let libsReady = Promise.resolve();
 
 function injectStyles() {
   const style = document.createElement("style");
@@ -73,13 +88,37 @@ function injectStyles() {
       display: flex;
       flex-direction: column;
     }
-    canvas {
-      display: block;
+    .preview-stage {
+      display: flex;
+      align-items: center;
+      justify-content: center;
       width: 100%;
+    }
+    .preview-stage canvas,
+    .preview-stage img {
+      display: block;
+      width: auto;
       height: auto;
       max-width: 100%;
+      max-height: 480px;
       border: 1px solid #fff;
       background: #000;
+    }
+    .preview-stage [hidden] {
+      display: none;
+    }
+    .preview-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-top: 2px;
+      font-size: 10px;
+      line-height: 1.3;
+      min-height: 1.3em;
+      color: #aaa;
+      font-variant-numeric: tabular-nums;
+      pointer-events: none;
     }
     label.field {
       display: flex;
@@ -107,8 +146,7 @@ function injectStyles() {
     input[type="text"] { flex: 1; width: auto; min-width: 0; }
     input[type="range"] { flex: 1; min-width: 0; accent-color: #fff; }
     input[type="radio"] { accent-color: #fff; }
-    .arena,
-    .images {
+    .arena {
       display: flex;
       flex-direction: column;
       gap: 6px;
@@ -141,6 +179,13 @@ function injectStyles() {
       min-height: 1.3em;
       text-align: center;
     }
+    .about {
+      margin: 4px 0 0;
+      text-align: center;
+      color: #888;
+      font-size: 12px;
+      line-height: 1.5;
+    }
     .credit {
       margin: 0;
       text-align: center;
@@ -154,13 +199,8 @@ function injectStyles() {
       color: #fff;
     }
     .counter {
-      font-size: 10px;
-      line-height: 1.3;
-      min-height: 1.3em;
-      margin-top: 2px;
       text-align: right;
-      font-variant-numeric: tabular-nums;
-      pointer-events: none;
+      color: #fff;
     }
   `;
   document.head.appendChild(style);
@@ -189,27 +229,13 @@ function numberInput(id, value, min, max) {
 function buildUi() {
   const root = document.getElementById("app");
 
-  ui.folder = document.createElement("input");
-  ui.folder.type = "file";
-  ui.folder.multiple = true;
-  ui.folder.webkitdirectory = true;
-  ui.folder.setAttribute("webkitdirectory", "");
-  ui.folder.setAttribute("directory", "");
-  ui.folder.setAttribute("aria-label", "Folder of images");
-  ui.folder.addEventListener("change", onFolderChosen);
-
-  ui.zip = document.createElement("input");
-  ui.zip.type = "file";
-  ui.zip.accept = ".zip,application/zip";
-  ui.zip.disabled = true;
-  ui.zip.setAttribute("aria-label", "Zip of images");
-  ui.zip.addEventListener("change", onZipChosen);
-
-  const images = document.createElement("div");
-  images.className = "images";
-  const imagesLabel = document.createElement("span");
-  imagesLabel.textContent = "Images (folder or zip)";
-  images.append(imagesLabel, field("Folder", ui.folder), field("Zip", ui.zip));
+  ui.files = document.createElement("input");
+  ui.files.type = "file";
+  ui.files.multiple = true;
+  ui.files.accept =
+    ".zip,.jpg,.jpeg,.png,.webp,.gif,application/zip,image/jpeg,image/png,image/webp,image/gif";
+  ui.files.setAttribute("aria-label", "Images (folder or zip)");
+  ui.files.addEventListener("change", onFilesChosen);
 
   ui.arenaUrl = document.createElement("input");
   ui.arenaUrl.type = "text";
@@ -247,18 +273,33 @@ function buildUi() {
   arenaLabel.textContent = "Are.na channel";
   arena.append(arenaLabel, arenaRow, field("Import limit", ui.arenaLimit), ui.arenaStatus);
 
+  ui.exportMeta = document.createElement("div");
+  ui.exportMeta.className = "export-meta";
+
   ui.counter = document.createElement("div");
   ui.counter.className = "counter";
   ui.counter.textContent = "0/" + ARENA_IMAGE_CAP;
+
+  const previewMeta = document.createElement("div");
+  previewMeta.className = "preview-meta";
+  previewMeta.append(ui.exportMeta, ui.counter);
 
   ui.canvas = document.createElement("canvas");
   ui.canvas.width = 480;
   ui.canvas.height = 480;
   ui.ctx = ui.canvas.getContext("2d");
 
+  ui.exportImg = document.createElement("img");
+  ui.exportImg.alt = "Exported GIF preview";
+  ui.exportImg.hidden = true;
+
+  const previewStage = document.createElement("div");
+  previewStage.className = "preview-stage";
+  previewStage.append(ui.canvas, ui.exportImg);
+
   const preview = document.createElement("div");
   preview.className = "preview";
-  preview.append(ui.canvas, ui.counter);
+  preview.append(previewStage, previewMeta);
 
   ui.play = document.createElement("button");
   ui.play.type = "button";
@@ -326,7 +367,7 @@ function buildUi() {
   ui.status.textContent = "Upload a folder or zip, or paste an Are.na channel";
 
   root.append(
-    images,
+    field("Images (folder or zip)", ui.files),
     arena,
     preview,
     ui.play,
@@ -340,6 +381,8 @@ function buildUi() {
     ui.download,
     ui.status
   );
+  const about = root.querySelector(".about");
+  if (about) root.append(about);
   const credit = root.querySelector(".credit");
   if (credit) root.append(credit);
 }
@@ -376,6 +419,250 @@ function gifEncoderQuality(userQuality) {
   return Math.max(1, Math.min(30, Math.round(31 - (userQuality / 100) * 30)));
 }
 
+function gifDelayMs(duration) {
+  return Math.max(10, Math.round(duration / 10) * 10);
+}
+
+function pixelSettingsKey(s) {
+  return [s.width, s.height, s.padding, s.fitMode, s.background, s.quality].join("|");
+}
+
+function exportSettingsKey(s) {
+  return pixelSettingsKey(s) + "|" + gifDelayMs(s.duration);
+}
+
+function formatBytes(bytes) {
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0) + " KB";
+  return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+}
+
+function updateExportMeta() {
+  if (!ui.exportMeta) return;
+  const s = readSettings();
+  const delay = gifDelayMs(s.duration);
+  const parts = [s.width + "x" + s.height, delay + "ms"];
+  if (state.exportUrl && !ui.exportImg.hidden) {
+    parts.push(formatBytes(state.exportBytes), "GIF");
+  } else if (state.frames.length && previewState.cache.size) {
+    let total = 0;
+    for (const entry of previewState.cache.values()) total += entry.bytes;
+    const est = Math.round((total / previewState.cache.size) * state.frames.length);
+    parts.push("~" + formatBytes(est));
+  }
+  ui.exportMeta.textContent = parts.join(" · ");
+}
+
+function pagesToGifBlob(frame) {
+  const lastIdx = frame.data.length - 1;
+  const len = lastIdx * frame.pageSize + frame.cursor;
+  const bytes = new Uint8Array(len);
+  let offset = 0;
+  for (let i = 0; i < frame.data.length; i++) {
+    const page = frame.data[i];
+    if (i === lastIdx) {
+      bytes.set(page.subarray(0, frame.cursor), offset);
+    } else {
+      bytes.set(page, offset);
+      offset += frame.pageSize;
+    }
+  }
+  return new Blob([bytes], { type: "image/gif" });
+}
+
+async function decodeGifBlob(blob) {
+  try {
+    return await createImageBitmap(blob);
+  } catch {
+    const url = URL.createObjectURL(blob);
+    try {
+      const img = new Image();
+      img.src = url;
+      await img.decode();
+      return await createImageBitmap(img);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+}
+
+function resetPreviewWorker() {
+  if (previewState.worker) {
+    previewState.worker.terminate();
+    previewState.worker = null;
+  }
+  previewState.busy = false;
+}
+
+function clearPreviewCache() {
+  if (previewState.timer) {
+    clearTimeout(previewState.timer);
+    previewState.timer = 0;
+  }
+  previewState.token += 1;
+  for (const entry of previewState.cache.values()) {
+    if (entry.bitmap && typeof entry.bitmap.close === "function") entry.bitmap.close();
+  }
+  previewState.cache.clear();
+  previewState.key = "";
+}
+
+function clearExportPreview(resumePlayback) {
+  const wasShowingExport = Boolean(state.exportUrl && ui.exportImg && !ui.exportImg.hidden);
+  if (state.exportUrl) {
+    URL.revokeObjectURL(state.exportUrl);
+    state.exportUrl = null;
+    state.exportBytes = 0;
+    state.exportKey = "";
+  }
+  if (ui.exportImg) {
+    ui.exportImg.hidden = true;
+    ui.exportImg.removeAttribute("src");
+  }
+  if (ui.canvas) ui.canvas.hidden = false;
+  if (wasShowingExport && resumePlayback && state.frames.length > 1) {
+    state.playing = true;
+    state.lastSwitch = 0;
+    ui.play.textContent = "Pause";
+  }
+}
+
+function previewCacheLimit(width, height) {
+  const frameBytes = Math.max(1, width * height * 4);
+  return Math.max(2, Math.min(state.frames.length || 2, Math.floor((32 * 1024 * 1024) / frameBytes)));
+}
+
+function schedulePreviewEncode(delayMs = 120) {
+  if (previewState.timer) clearTimeout(previewState.timer);
+  previewState.timer = setTimeout(() => {
+    previewState.timer = 0;
+    if (!state.frames.length || state.encoding || (state.exportUrl && !ui.exportImg.hidden)) return;
+    if (previewState.busy) resetPreviewWorker();
+    encodePreviewFrame(state.frameIndex);
+  }, delayMs);
+}
+
+function nextUncachedFrame(startIndex) {
+  const total = state.frames.length;
+  for (let offset = 1; offset <= total; offset++) {
+    const idx = (startIndex + offset) % total;
+    if (!previewState.cache.has(idx)) return idx;
+  }
+  return -1;
+}
+
+function encodePreviewFrame(frameIndex) {
+  if (!state.frames.length || state.encoding || previewState.busy) return;
+  if (frameIndex < 0 || frameIndex >= state.frames.length) return;
+
+  const s = readSettings();
+  const key = pixelSettingsKey(s);
+  if (previewState.key !== key) {
+    for (const entry of previewState.cache.values()) {
+      if (entry.bitmap && typeof entry.bitmap.close === "function") entry.bitmap.close();
+    }
+    previewState.cache.clear();
+    previewState.key = key;
+  }
+  if (previewState.cache.has(frameIndex)) return;
+
+  if (!previewState.offscreen) {
+    previewState.offscreen = document.createElement("canvas");
+    previewState.offCtx = previewState.offscreen.getContext("2d", { willReadFrequently: true });
+  }
+  if (previewState.offscreen.width !== s.width) previewState.offscreen.width = s.width;
+  if (previewState.offscreen.height !== s.height) previewState.offscreen.height = s.height;
+
+  drawFrame(
+    previewState.offCtx,
+    state.frames[frameIndex],
+    s.width,
+    s.height,
+    s.padding,
+    s.fitMode,
+    s.background
+  );
+  const imageData = previewState.offCtx.getImageData(0, 0, s.width, s.height);
+
+  if (!previewState.worker) {
+    previewState.worker = new Worker(workerUrl);
+  }
+
+  const token = previewState.token;
+  previewState.busy = true;
+
+  previewState.worker.onmessage = async (event) => {
+    previewState.busy = false;
+    if (token !== previewState.token || key !== previewState.key) {
+      if (state.frames.length && !state.encoding && !previewState.timer) {
+        encodePreviewFrame(state.frameIndex);
+      }
+      return;
+    }
+
+    try {
+      const blob = pagesToGifBlob(event.data);
+      const bitmap = await decodeGifBlob(blob);
+      if (token !== previewState.token || key !== previewState.key) {
+        if (typeof bitmap.close === "function") bitmap.close();
+        return;
+      }
+
+      const maxEntries = previewCacheLimit(s.width, s.height);
+      while (previewState.cache.size >= maxEntries) {
+        const oldestKey = previewState.cache.keys().next().value;
+        const oldest = previewState.cache.get(oldestKey);
+        previewState.cache.delete(oldestKey);
+        if (oldest && oldest.bitmap && typeof oldest.bitmap.close === "function") {
+          oldest.bitmap.close();
+        }
+      }
+
+      previewState.cache.set(frameIndex, { bitmap, bytes: blob.size });
+      if (state.frameIndex === frameIndex && !ui.canvas.hidden) {
+        draw();
+      } else {
+        updateExportMeta();
+      }
+
+      if (
+        state.playing &&
+        !state.encoding &&
+        !previewState.timer &&
+        s.width * s.height <= 640 * 640 &&
+        previewState.cache.size < maxEntries
+      ) {
+        const nextIdx = nextUncachedFrame(state.frameIndex);
+        if (nextIdx !== -1) encodePreviewFrame(nextIdx);
+      }
+    } catch {
+      // Keep crisp canvas fallback if preview decode fails
+    }
+  };
+
+  previewState.worker.onerror = () => {
+    resetPreviewWorker();
+  };
+
+  previewState.worker.postMessage(
+    {
+      index: 0,
+      last: true,
+      delay: gifDelayMs(s.duration),
+      transparent: null,
+      width: s.width,
+      height: s.height,
+      quality: gifEncoderQuality(s.quality),
+      dither: false,
+      globalPalette: false,
+      repeat: 0,
+      canTransfer: false,
+      data: imageData.data,
+    },
+    [imageData.data.buffer]
+  );
+}
+
 function drawFrame(ctx, img, width, height, padding, fitMode, background) {
   ctx.fillStyle = background;
   ctx.fillRect(0, 0, width, height);
@@ -406,40 +693,89 @@ function drawFrame(ctx, img, width, height, padding, fitMode, background) {
 }
 
 function draw() {
-  const { width, height, padding, fitMode, background } = readSettings();
+  const s = readSettings();
+  const { width, height, padding, fitMode, background } = s;
   if (ui.canvas.width !== width) ui.canvas.width = width;
   if (ui.canvas.height !== height) ui.canvas.height = height;
+  ui.canvas.style.aspectRatio = width + " / " + height;
 
   if (!state.frames.length) {
     ui.ctx.fillStyle = background;
     ui.ctx.fillRect(0, 0, width, height);
     updateCounter(0);
+    updateExportMeta();
     return;
   }
 
-  const img = state.frames[state.frameIndex];
-  drawFrame(ui.ctx, img, width, height, padding, fitMode, background);
+  const key = pixelSettingsKey(s);
+  const cached = previewState.key === key ? previewState.cache.get(state.frameIndex) : null;
+  if (cached) {
+    ui.ctx.clearRect(0, 0, width, height);
+    ui.ctx.drawImage(cached.bitmap, 0, 0);
+  } else {
+    const img = state.frames[state.frameIndex];
+    drawFrame(ui.ctx, img, width, height, padding, fitMode, background);
+    if (!previewState.busy && !previewState.timer && !state.encoding && !ui.canvas.hidden) {
+      encodePreviewFrame(state.frameIndex);
+    }
+  }
   updateCounter();
+  updateExportMeta();
 }
 
 function onSettingsChange() {
-  ui.qualityValue.textContent = String(readSettings().quality);
+  const s = readSettings();
+  ui.qualityValue.textContent = String(s.quality);
+
+  const nextExportKey = exportSettingsKey(s);
+  if (state.exportUrl && nextExportKey !== state.exportKey) {
+    clearExportPreview(true);
+  }
+
+  const nextPixelKey = pixelSettingsKey(s);
+  const pixelChanged = previewState.key !== nextPixelKey;
+  if (previewState.key && pixelChanged) {
+    clearPreviewCache();
+  }
+
+  if (
+    state.frames.length &&
+    !state.encoding &&
+    !ui.canvas.hidden &&
+    (pixelChanged || !previewState.cache.has(state.frameIndex))
+  ) {
+    schedulePreviewEncode(120);
+  }
+
   draw();
 }
 
 function togglePlay() {
   if (!state.frames.length) return;
+  if (state.exportUrl && !ui.exportImg.hidden) {
+    ui.exportImg.hidden = true;
+    ui.canvas.hidden = false;
+    state.playing = false;
+    state.lastSwitch = 0;
+    ui.play.textContent = "Play";
+    draw();
+    return;
+  }
   state.playing = !state.playing;
   state.lastSwitch = 0;
   ui.play.textContent = state.playing ? "Pause" : "Play";
+  if (state.playing && !previewState.busy && !previewState.timer) {
+    const nextIdx = nextUncachedFrame(state.frameIndex);
+    if (nextIdx !== -1) encodePreviewFrame(nextIdx);
+  }
 }
 
 function tick(now) {
   requestAnimationFrame(tick);
   if (!state.playing || !state.frames.length) return;
-  const { duration } = readSettings();
+  const delay = gifDelayMs(readSettings().duration);
   if (!state.lastSwitch) state.lastSwitch = now;
-  if (now - state.lastSwitch >= duration) {
+  if (now - state.lastSwitch >= delay) {
     state.frameIndex = (state.frameIndex + 1) % state.frames.length;
     state.lastSwitch = now;
     draw();
@@ -447,6 +783,9 @@ function tick(now) {
 }
 
 function clearFrames() {
+  clearExportPreview(false);
+  clearPreviewCache();
+  resetPreviewWorker();
   for (const frame of state.frames) {
     if (typeof frame.close === "function") frame.close();
   }
@@ -459,6 +798,7 @@ function clearFrames() {
   ui.download.disabled = true;
   if (ui.arenaStatus) ui.arenaStatus.textContent = "";
   updateCounter(0);
+  updateExportMeta();
 }
 
 function isImagePath(name) {
@@ -503,16 +843,27 @@ async function loadZip(file) {
   setFrames(frames, frames.length + " image" + (frames.length === 1 ? "" : "s"));
 }
 
-async function onZipChosen(event) {
-  const file = event.target.files && event.target.files[0];
-  if (!file) return;
-  if (ui.folder) ui.folder.value = "";
+function isZipFile(file) {
+  if (!file) return false;
+  if (/\.zip$/i.test(file.name)) return true;
+  return file.type === "application/zip" || file.type === "application/x-zip-compressed";
+}
+
+async function onFilesChosen(event) {
+  const list = event.target.files;
+  if (!list || !list.length) return;
+  const files = Array.from(list);
   try {
-    await loadZip(file);
+    if (files.length === 1 && isZipFile(files[0])) {
+      await libsReady;
+      await loadZip(files[0]);
+    } else {
+      await loadFolder(files);
+    }
   } catch (err) {
     clearFrames();
     draw();
-    setStatus(err && err.message ? err.message : "Could not read zip");
+    setStatus(err && err.message ? err.message : "Could not read files");
   }
 }
 
@@ -535,19 +886,6 @@ async function loadFolder(fileList) {
   }
 
   setFrames(frames, frames.length + " image" + (frames.length === 1 ? "" : "s"));
-}
-
-async function onFolderChosen(event) {
-  const files = event.target.files;
-  if (!files || !files.length) return;
-  if (ui.zip) ui.zip.value = "";
-  try {
-    await loadFolder(files);
-  } catch (err) {
-    clearFrames();
-    draw();
-    setStatus(err && err.message ? err.message : "Could not read folder");
-  }
 }
 
 function parseChannelSlug(raw) {
@@ -637,10 +975,16 @@ async function bitmapFromUrl(url) {
 }
 
 function setFrames(frames, status, target) {
+  clearExportPreview(false);
+  clearPreviewCache();
   state.frames = frames;
   state.frameIndex = 0;
+  state.lastSwitch = 0;
+  state.playing = frames.length > 1;
   ui.play.disabled = false;
+  ui.play.textContent = state.playing ? "Pause" : "Play";
   ui.download.disabled = false;
+  schedulePreviewEncode(0);
   draw();
   (target || ui.status).textContent = status;
 }
@@ -701,10 +1045,32 @@ async function onArenaLoad() {
   }
 }
 
+function triggerGifDownload(url) {
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "aregif.gif";
+  a.click();
+}
+
 function downloadGif() {
   if (!state.frames.length || state.encoding) return;
 
-  const { width, height, duration, padding, quality, fitMode, background } = readSettings();
+  const settings = readSettings();
+  const { width, height, duration, padding, quality, fitMode, background } = settings;
+  const currentExportKey = exportSettingsKey(settings);
+
+  if (state.exportUrl && state.exportKey === currentExportKey) {
+    triggerGifDownload(state.exportUrl);
+    return;
+  }
+
+  clearExportPreview(false);
+  resetPreviewWorker();
+  if (previewState.timer) {
+    clearTimeout(previewState.timer);
+    previewState.timer = 0;
+  }
+
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
@@ -737,12 +1103,31 @@ function downloadGif() {
     state.encoding = false;
     ui.download.disabled = false;
     const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "aregif.gif";
-    a.click();
-    URL.revokeObjectURL(url);
-    setStatus(state.frames.length + " image" + (state.frames.length === 1 ? "" : "s"));
+    triggerGifDownload(url);
+
+    if (state.frames.length && exportSettingsKey(readSettings()) === currentExportKey) {
+      state.exportUrl = url;
+      state.exportBytes = blob.size;
+      state.exportKey = currentExportKey;
+
+      ui.exportImg.src = url;
+      ui.exportImg.style.aspectRatio = width + " / " + height;
+      ui.exportImg.hidden = false;
+      ui.canvas.hidden = true;
+      state.playing = false;
+      ui.play.textContent = state.frames.length > 1 ? "Pause" : "Play";
+      updateExportMeta();
+    } else {
+      URL.revokeObjectURL(url);
+    }
+
+    setStatus(
+      state.frames.length +
+        " image" +
+        (state.frames.length === 1 ? "" : "s") +
+        " · " +
+        formatBytes(blob.size)
+    );
   });
 
   gif.on("error", (err) => {
@@ -766,14 +1151,15 @@ function loadScript(href) {
 
 async function main() {
   injectStyles();
+  const base = import.meta.url;
+  libsReady = Promise.all([
+    loadScript(new URL("./vendor/jszip.min.js", base).href),
+    loadScript(new URL("./vendor/gif.js", base).href),
+  ]);
   buildUi();
   draw();
   requestAnimationFrame(tick);
-
-  const base = import.meta.url;
-  await loadScript(new URL("./vendor/jszip.min.js", base).href);
-  await loadScript(new URL("./vendor/gif.js", base).href);
-  ui.zip.disabled = false;
+  await libsReady;
 }
 
 main().catch((err) => {
